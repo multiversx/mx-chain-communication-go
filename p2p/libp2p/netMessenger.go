@@ -448,7 +448,10 @@ func (netMes *networkMessenger) createPubSub(messageSigning messageSigningConfig
 		optsPS = append(optsPS, pubsub.WithMessageSignaturePolicy(noSignPolicy))
 	}
 
-	optsPS = append(optsPS, pubsub.WithMaxMessageSize(pubSubMaxMessageSize))
+	optsPS = append(optsPS,
+		pubsub.WithMaxMessageSize(pubSubMaxMessageSize),
+		pubsub.WithAppSpecificRpcInspector(filterGossipPublishes),
+	)
 
 	return pubsub.NewGossipSub(netMes.ctx, netMes.p2pHost, optsPS...)
 }
