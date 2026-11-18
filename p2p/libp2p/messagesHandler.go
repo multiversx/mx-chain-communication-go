@@ -372,7 +372,7 @@ func (handler *messagesHandler) pubsubCallback(topicProcs TopicProcessor, topic 
 					"topic", topic,
 					"originator", p2p.MessageOriginatorPid(msg),
 					"from connected peer", p2p.PeerIdToShortString(fromConnectedPeer),
-					"seq no", p2p.MessageOriginatorSeq(msg),
+					"seq no", sequenceForLog(msg.SeqNo()),
 					"topic identifier", identifiers[index],
 				)
 				validationResult = pubsub.ValidationReject
@@ -445,7 +445,7 @@ func (handler *messagesHandler) checkMessage(msg p2p.MessageP2P, pid core.PeerID
 			"network", handler.networkType,
 			"originator pid", p2p.MessageOriginatorPid(msg),
 			"from connected pid", p2p.PeerIdToShortString(pid),
-			"sequence", hex.EncodeToString(msg.SeqNo()),
+			"sequence", sequenceForLog(msg.SeqNo()),
 			"timestamp", msg.Timestamp(),
 			"error", err,
 		)
@@ -457,6 +457,14 @@ func (handler *messagesHandler) checkMessage(msg p2p.MessageP2P, pid core.PeerID
 	return nil
 }
 
+func sequenceForLog(seq []byte) string {
+	const maxBytes = 16
+	if len(seq) > maxBytes {
+		return hex.EncodeToString(seq[:maxBytes]) + "..."
+	}
+	return hex.EncodeToString(seq)
+}
+
 func (handler *messagesHandler) blacklistPid(pid core.PeerID, banDuration time.Duration) {
 	if handler.connMonitor.PeerDenialEvaluator().IsDenied(pid) {
 		return
@@ -465,15 +473,16 @@ func (handler *messagesHandler) blacklistPid(pid core.PeerID, banDuration time.D
 		return
 	}
 
+	displayID := p2p.PeerIDForLog(pid)
 	handler.log.Debug("blacklisted due to incompatible p2p message",
-		"pid", pid.Pretty(),
+		"pid", displayID,
 		"time", banDuration,
 	)
 
 	err := handler.connMonitor.PeerDenialEvaluator().UpsertPeerID(pid, banDuration)
 	if err != nil {
 		handler.log.Warn("error blacklisting peer ID in network messenger",
-			"pid", pid.Pretty(),
+			"pid", displayID,
 			"error", err.Error(),
 		)
 	}
@@ -639,7 +648,7 @@ func (handler *messagesHandler) ProcessReceivedMessage(message p2p.MessageP2P, f
 					"topic", msg.Topic(),
 					"originator", p2p.MessageOriginatorPid(msg),
 					"from connected peer", p2p.PeerIdToShortString(fromConnectedPeer),
-					"seq no", p2p.MessageOriginatorSeq(msg),
+					"seq no", sequenceForLog(msg.SeqNo()),
 					"topic identifier", identifiers[index],
 				)
 				messageOk = false

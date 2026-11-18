@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/multiversx/mx-chain-communication-go/websocket"
@@ -33,6 +34,7 @@ type client struct {
 	retryDuration              time.Duration
 	safeCloser                 core.SafeCloser
 	log                        core.Logger
+	mutConn                    sync.RWMutex
 	wsConn                     websocket.WSConClient
 	transceiver                Transceiver
 	dropMessagesIfNoConnection bool
@@ -101,17 +103,30 @@ func (c *client) start() {
 	go func() {
 		timer := time.NewTimer(c.retryDuration)
 		defer timer.Stop()
+		conn := c.currentConnection()
 		for {
-			err := c.wsConn.OpenConnection(c.url)
+			err := conn.OpenConnection(c.url)
 			if err != nil && !errors.Is(err, data.ErrConnectionAlreadyOpen) {
 				c.log.Warn(fmt.Sprintf("c.openConnection(), retrying in %v...", c.retryDuration), "error", err)
 			}
 
 			if err == nil {
-				closed := c.transceiver.Listen(c.wsConn)
-				if closed {
-					_ = c.wsConn.Close()
+				select {
+				case <-c.safeCloser.ChanClose():
+					_ = conn.Close()
+					return
+				default:
 				}
+				if !c.transceiver.Listen(conn) {
+					return
+				}
+				_ = conn.Close()
+
+				// Keep late send timeouts scoped to their original connection.
+				conn = connection.NewWSConnClient(c.retryDuration)
+				c.mutConn.Lock()
+				c.wsConn = conn
+				c.mutConn.Unlock()
 			}
 
 			timer.Reset(c.retryDuration)
@@ -125,14 +140,22 @@ func (c *client) start() {
 	}()
 }
 
+func (c *client) currentConnection() websocket.WSConClient {
+	c.mutConn.RLock()
+	defer c.mutConn.RUnlock()
+
+	return c.wsConn
+}
+
 // Send will send the provided payload from args
 func (c *client) Send(payload []byte, topic string) error {
-	dropMessage := c.dropMessagesIfNoConnection && !c.wsConn.IsOpen()
+	conn := c.currentConnection()
+	dropMessage := c.dropMessagesIfNoConnection && !conn.IsOpen()
 	if dropMessage {
 		return nil
 	}
 
-	return c.transceiver.Send(payload, topic, c.wsConn)
+	return c.transceiver.Send(payload, topic, conn)
 }
 
 // SetPayloadHandler set the payload handler
@@ -142,7 +165,7 @@ func (c *client) SetPayloadHandler(handler websocket.PayloadHandler) error {
 
 // Close will close the component
 func (c *client) Close() error {
-	defer c.safeCloser.Close()
+	c.safeCloser.Close()
 
 	var lastErr error
 
@@ -153,7 +176,7 @@ func (c *client) Close() error {
 		lastErr = err
 	}
 
-	err = c.wsConn.Close()
+	err = c.currentConnection().Close()
 	if err != nil {
 		c.log.Warn("client.Close() cannot close connection", "error", err)
 		lastErr = err

@@ -1,14 +1,18 @@
 package client
 
 import (
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/multiversx/mx-chain-communication-go/testscommon"
+	txmock "github.com/multiversx/mx-chain-communication-go/testscommon/transceiver"
 	"github.com/multiversx/mx-chain-communication-go/websocket"
 	"github.com/multiversx/mx-chain-communication-go/websocket/data"
+	"github.com/multiversx/mx-chain-communication-go/websocket/transceiver"
+	"github.com/multiversx/mx-chain-core-go/core/closing"
 	"github.com/multiversx/mx-chain-core-go/data/outport"
 	"github.com/stretchr/testify/require"
 )
@@ -120,4 +124,101 @@ func TestClient_DropMessageIfNoConnection(t *testing.T) {
 
 	err = ws.Send([]byte("test"), "test")
 	require.Nil(t, err)
+}
+
+func TestClient_AckWriteFailureRedialsWhileOldSendAwaitsAck(t *testing.T) {
+	args := createArgs()
+	tx, err := transceiver.NewTransceiver(transceiver.ArgsTransceiver{
+		RetryDurationInSec: 1,
+		PayloadConverter:   args.PayloadConverter,
+		Log:                args.Log,
+		WithAcknowledge:    true,
+		AckTimeoutInSec:    1,
+	})
+	require.NoError(t, err)
+	payload, err := args.PayloadConverter.ConstructPayload(&data.WsMessage{
+		Type: data.PayloadMessage, WithAcknowledge: true,
+	})
+	require.NoError(t, err)
+
+	sent := make(chan struct{})
+	var reads, writes, closes atomic.Int32
+	first := &testscommon.WebsocketConnectionStub{
+		ReadMessageCalled: func() (int, []byte, error) {
+			<-sent
+			if reads.Add(1) > 1 {
+				return 0, nil, data.ErrConnectionNotOpen
+			}
+			return 2, payload, nil
+		},
+		WriteMessageCalled: func(int, []byte) error {
+			if writes.Add(1) == 1 {
+				close(sent)
+				return nil
+			}
+			return data.ErrConnectionNotOpen
+		},
+		CloseCalled: func() error { closes.Add(1); return nil },
+	}
+	server := testscommon.NewHttpTestEchoHandler()
+	defer server.Close()
+	c := &client{
+		wsConn:        first,
+		transceiver:   tx,
+		safeCloser:    closing.NewSafeChanCloser(),
+		retryDuration: 10 * time.Millisecond,
+		url:           "ws" + strings.TrimPrefix(server.URL, "http") + "/echo",
+		log:           args.Log,
+	}
+	c.start()
+	defer func() { _ = c.Close() }()
+
+	result := make(chan error, 1)
+	go func() { result <- c.Send([]byte("first"), "topic") }()
+	require.Eventually(t, func() bool { return c.currentConnection().IsOpen() }, time.Second, time.Millisecond)
+	replacement := c.currentConnection()
+	select {
+	case <-result:
+		t.Fatal("old send finished before reconnect")
+	default:
+	}
+	require.ErrorIs(t, <-result, data.ErrAckTimeout)
+	require.Same(t, replacement, c.currentConnection())
+	require.True(t, replacement.IsOpen())
+	require.EqualValues(t, 1, reads.Load())
+	require.EqualValues(t, 2, writes.Load())
+	require.EqualValues(t, 2, closes.Load())
+}
+
+func TestClient_ShutdownDuringDialClosesLateConnection(t *testing.T) {
+	started := make(chan struct{})
+	finish := make(chan struct{})
+	closed := make(chan struct{}, 2)
+	conn := &testscommon.WebsocketConnectionStub{
+		OpenConnectionCalled: func(string) error {
+			close(started)
+			<-finish
+			return nil
+		},
+		CloseCalled: func() error { closed <- struct{}{}; return nil },
+	}
+	c := &client{
+		wsConn:        conn,
+		safeCloser:    closing.NewSafeChanCloser(),
+		transceiver:   &txmock.WebSocketTransceiverStub{},
+		retryDuration: time.Second,
+		log:           createArgs().Log,
+	}
+	c.start()
+	<-started
+	err := c.Close()
+	close(finish)
+	require.NoError(t, err)
+	for range 2 {
+		select {
+		case <-closed:
+		case <-time.After(time.Second):
+			t.Fatal("connection returned by dial survived shutdown")
+		}
+	}
 }

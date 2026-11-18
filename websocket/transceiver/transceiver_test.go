@@ -96,8 +96,8 @@ func TestReceiver_ListenAndClose(t *testing.T) {
 
 	go func() {
 		webSocketsReceiver.Listen(conn)
-		wg.Done()
 		atomic.AddUint64(&count, 1)
+		wg.Done()
 	}()
 
 	_ = webSocketsReceiver.Close()
@@ -413,4 +413,52 @@ func TestWsTransceiver_ListenReturnsTrue(t *testing.T) {
 
 	closed := webSocketTransceiver.Listen(conn)
 	require.True(t, closed)
+}
+
+func TestTransceiver_HandlerFailureAckPolicy(t *testing.T) {
+	for _, blocking := range []bool{true, false} {
+		args := createArgs()
+		args.BlockingAckOnError = blocking
+		tx, err := NewTransceiver(args)
+		require.NoError(t, err)
+		require.NoError(t, tx.SetPayloadHandler(&testscommon.PayloadHandlerStub{
+			ProcessPayloadCalled: func([]byte, string, uint32) error { return errors.New("processing failed") },
+		}))
+		payload, err := args.PayloadConverter.ConstructPayload(&data.WsMessage{Type: data.PayloadMessage, WithAcknowledge: true, Counter: 12})
+		require.NoError(t, err)
+		wroteAck := false
+		conn := &testscommon.WebsocketConnectionStub{WriteMessageCalled: func(_ int, b []byte) error {
+			ack, err := args.PayloadConverter.ExtractWsMessage(b)
+			require.NoError(t, err)
+			require.EqualValues(t, data.AckMessage, ack.Type)
+			require.EqualValues(t, 12, ack.Counter)
+			wroteAck = true
+			return nil
+		}}
+		require.NoError(t, tx.verifyPayloadAndSendAckIfNeeded(conn, payload))
+		require.Equal(t, !blocking, wroteAck)
+	}
+}
+
+func TestTransceiver_SkipsAckWithoutClosingListener(t *testing.T) {
+	args := createArgs()
+	tx, err := NewTransceiver(args)
+	require.NoError(t, err)
+	conn := &testscommon.WebsocketConnectionStub{WriteMessageCalled: func(int, []byte) error {
+		t.Fatal("unexpected ack write")
+		return nil
+	}}
+	for _, msg := range []*data.WsMessage{
+		{Type: data.PayloadMessage},
+		{Type: 99, WithAcknowledge: true},
+	} {
+		payload, err := args.PayloadConverter.ConstructPayload(msg)
+		require.NoError(t, err)
+		require.NoError(t, tx.verifyPayloadAndSendAckIfNeeded(conn, payload))
+	}
+
+	converter, err := webSocket.NewWebSocketPayloadConverter(&testscommon.MarshallerMock{Fail: true})
+	require.NoError(t, err)
+	tx.payloadParser = converter
+	require.NoError(t, tx.sendAckIfNeeded(conn, &data.WsMessage{WithAcknowledge: true}))
 }

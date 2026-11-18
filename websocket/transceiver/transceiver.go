@@ -2,7 +2,6 @@ package transceiver
 
 import (
 	"errors"
-	"os"
 	"strings"
 	"sync"
 	"time"
@@ -33,7 +32,6 @@ type wsTransceiver struct {
 	mutPayloadHandler  sync.RWMutex
 	log                core.Logger
 	safeCloser         core.SafeCloser
-	retryDuration      time.Duration
 	ackTimeout         time.Duration
 	mapAck             map[uint64]chan struct{}
 	mutMapAck          sync.Mutex
@@ -52,7 +50,6 @@ func NewTransceiver(args ArgsTransceiver) (*wsTransceiver, error) {
 
 	return &wsTransceiver{
 		log:                args.Log,
-		retryDuration:      time.Duration(args.RetryDurationInSec) * time.Second,
 		ackTimeout:         time.Duration(args.AckTimeoutInSec) * time.Second,
 		blockingAckOnError: args.BlockingAckOnError,
 		safeCloser:         closing.NewSafeChanCloser(),
@@ -98,7 +95,9 @@ func (wt *wsTransceiver) Listen(connection webSocket.WSConClient) bool {
 	for {
 		_, message, err := connection.ReadMessage()
 		if err == nil {
-			wt.verifyPayloadAndSendAckIfNeeded(connection, message)
+			err = wt.verifyPayloadAndSendAckIfNeeded(connection, message)
+		}
+		if err == nil {
 			continue
 		}
 
@@ -120,26 +119,26 @@ func (wt *wsTransceiver) Listen(connection webSocket.WSConClient) bool {
 	}
 }
 
-func (wt *wsTransceiver) verifyPayloadAndSendAckIfNeeded(connection webSocket.WSConClient, payload []byte) {
+func (wt *wsTransceiver) verifyPayloadAndSendAckIfNeeded(connection webSocket.WSConClient, payload []byte) error {
 	if len(payload) == 0 {
 		wt.log.Debug("wt.verifyPayloadAndSendAckIfNeeded(): empty payload")
-		return
+		return nil
 	}
 
 	wsMessage, err := wt.payloadParser.ExtractWsMessage(payload)
 	if err != nil {
 		wt.log.Warn("wt.verifyPayloadAndSendAckIfNeeded: cannot extract payload data", "error", err.Error())
-		return
+		return nil
 	}
 
 	if wsMessage.Type == data.AckMessage {
 		wt.handleAckMessage(wsMessage.Counter)
-		return
+		return nil
 	}
 
 	if wsMessage.Type != data.PayloadMessage {
 		wt.log.Debug("received an unknown message type", "message type received", wsMessage.Type)
-		return
+		return nil
 	}
 
 	wt.mutPayloadHandler.RLock()
@@ -149,10 +148,10 @@ func (wt *wsTransceiver) verifyPayloadAndSendAckIfNeeded(connection webSocket.WS
 	err = handler.ProcessPayload(wsMessage.Payload, wsMessage.Topic, wsMessage.Version)
 	if err != nil && wt.blockingAckOnError {
 		wt.log.Warn("wt.payloadHandler.ProcessPayload: cannot handle payload", "error", err)
-		return
+		return nil
 	}
 
-	wt.sendAckIfNeeded(connection, wsMessage)
+	return wt.sendAckIfNeeded(connection, wsMessage)
 }
 
 func (wt *wsTransceiver) handleAckMessage(counter uint64) {
@@ -169,13 +168,10 @@ func (wt *wsTransceiver) handleAckMessage(counter uint64) {
 	delete(wt.mapAck, counter)
 }
 
-func (wt *wsTransceiver) sendAckIfNeeded(connection webSocket.WSConClient, wsMessage *data.WsMessage) {
+func (wt *wsTransceiver) sendAckIfNeeded(connection webSocket.WSConClient, wsMessage *data.WsMessage) error {
 	if !wsMessage.WithAcknowledge {
-		return
+		return nil
 	}
-
-	timer := time.NewTimer(wt.retryDuration)
-	defer timer.Stop()
 
 	ackWsMessage := &data.WsMessage{
 		Counter: wsMessage.Counter,
@@ -184,35 +180,10 @@ func (wt *wsTransceiver) sendAckIfNeeded(connection webSocket.WSConClient, wsMes
 	wsMessageBytes, errConstruct := wt.payloadParser.ConstructPayload(ackWsMessage)
 	if errConstruct != nil {
 		wt.log.Warn("sendAckIfNeeded.ConstructPayload: cannot prepare message", "error", errConstruct)
-		return
+		return nil
 	}
 
-	for {
-		timer.Reset(wt.retryDuration)
-
-		err := connection.WriteMessage(websocket.BinaryMessage, wsMessageBytes)
-		if err == nil {
-			return
-		}
-
-		if errors.Is(err, os.ErrDeadlineExceeded) {
-			wt.log.Error("write deadline exceeded, closing connection", "error", err)
-			_ = connection.Close()
-			return
-		}
-
-		if !strings.Contains(err.Error(), data.ErrConnectionNotOpen.Error()) {
-			wt.log.Error("could not write acknowledge message", "error", err.Error(), "retrying in", wt.retryDuration)
-		}
-
-		wt.log.Debug("wt.sendAckIfNeeded(): cannot write ack", "error", err)
-
-		select {
-		case <-timer.C:
-		case <-wt.safeCloser.ChanClose():
-			return
-		}
-	}
+	return connection.WriteMessage(websocket.BinaryMessage, wsMessageBytes)
 }
 
 // Send will prepare and send the provided WsSendArgs
