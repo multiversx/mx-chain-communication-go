@@ -101,6 +101,7 @@ func (s *server) connectionHandler(connection webSocket.WSConClient) {
 	})
 	if err != nil {
 		s.log.Warn("s.connectionHandler cannot create transceiver", "error", err)
+		_ = connection.Close()
 		return
 	}
 	err = webSocketTransceiver.SetPayloadHandler(s.currentPayloadHandler())
@@ -108,14 +109,17 @@ func (s *server) connectionHandler(connection webSocket.WSConClient) {
 		s.log.Warn("s.SetPayloadHandler cannot set payload handler", "error", err)
 	}
 
-	s.transceiversAndConn.addTransceiverAndConn(webSocketTransceiver, connection)
+	if !s.transceiversAndConn.addTransceiverAndConn(webSocketTransceiver, connection) {
+		_ = connection.Close()
+		return
+	}
 
 	go func() {
-		// this method is blocking
 		_ = webSocketTransceiver.Listen(connection)
 		s.log.Info("connection closed", "client id", connection.GetID())
-		// if method listen will end, the client was disconnected, and we should remove the listener from the list
-		s.transceiversAndConn.remove(connection.GetID())
+		if !s.transceiversAndConn.remove(connection.GetID()) {
+			return
+		}
 		errC := connection.Close()
 		if errC != nil {
 			s.log.Trace("cannot close connection", "id", connection.GetID(), "error", errC)
@@ -193,6 +197,10 @@ func (s *server) start() {
 
 // SetPayloadHandler will set the provided payload handler
 func (s *server) SetPayloadHandler(handler webSocket.PayloadHandler) error {
+	if check.IfNil(handler) {
+		return data.ErrNilPayloadProcessor
+	}
+
 	s.mutPayloadHandler.Lock()
 	s.payloadHandler = handler
 	s.mutPayloadHandler.Unlock()
@@ -216,7 +224,7 @@ func (s *server) Close() error {
 		lastError = err
 	}
 
-	for _, tuple := range s.transceiversAndConn.getAll() {
+	for _, tuple := range s.transceiversAndConn.takeAll() {
 		err = tuple.transceiver.Close()
 		if err != nil {
 			s.log.Debug("server.Close() cannot close transceiver", "error", err)

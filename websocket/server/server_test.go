@@ -293,3 +293,64 @@ func TestServer_CloseAllowsHandlerRegistrationDuringCallback(t *testing.T) {
 	}
 	require.Same(t, replacement, s.currentPayloadHandler())
 }
+
+func newShutdownTestServer() *server {
+	args := createArgs()
+	return &server{
+		httpServer:          &testscommon.HttpServerStub{},
+		transceiversAndConn: newTransceiversAndConnHolder(),
+		log:                 args.Log,
+		payloadHandler:      &testscommon.PayloadHandlerStub{},
+		payloadConverter:    args.PayloadConverter,
+		retryDuration:       time.Second,
+	}
+}
+
+func TestServer_RejectsNilHandlerAndRetainsPreviousHandler(t *testing.T) {
+	s := newShutdownTestServer()
+	expected := errors.New("handler closed")
+	handler := &testscommon.PayloadHandlerStub{CloseCalled: func() error { return expected }}
+	require.NoError(t, s.SetPayloadHandler(handler))
+	require.ErrorIs(t, s.SetPayloadHandler(nil), data.ErrNilPayloadProcessor)
+	require.ErrorIs(t, s.SetPayloadHandler((*testscommon.PayloadHandlerStub)(nil)), data.ErrNilPayloadProcessor)
+	require.ErrorIs(t, s.Close(), expected)
+}
+
+func TestServer_ReleasesUnregisteredSocket(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		prepare func(*testing.T, *server)
+	}{
+		{"registration after shutdown", func(t *testing.T, s *server) { require.NoError(t, s.Close()) }},
+		{"invalid transceiver", func(_ *testing.T, s *server) { s.retryDuration = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newShutdownTestServer()
+			tc.prepare(t, s)
+			release := make(chan struct{})
+			defer close(release)
+			var closes atomic.Int32
+			s.connectionHandler(&testscommon.WebsocketConnectionStub{
+				CloseCalled:       func() error { closes.Add(1); return nil },
+				ReadMessageCalled: func() (int, []byte, error) { <-release; return 0, nil, io.EOF },
+			})
+			require.EqualValues(t, 1, closes.Load())
+			require.Empty(t, s.transceiversAndConn.getAll())
+		})
+	}
+}
+
+func TestServer_ShutdownOwnsRegisteredConnections(t *testing.T) {
+	s := newShutdownTestServer()
+	release := make(chan struct{})
+	defer close(release)
+	var closes atomic.Int32
+	s.connectionHandler(&testscommon.WebsocketConnectionStub{
+		CloseCalled:       func() error { closes.Add(1); return nil },
+		ReadMessageCalled: func() (int, []byte, error) { <-release; return 0, nil, io.EOF },
+	})
+	require.NoError(t, s.Close())
+	require.EqualValues(t, 1, closes.Load())
+	require.False(t, s.transceiversAndConn.remove(""))
+	require.Empty(t, s.transceiversAndConn.getAll())
+}

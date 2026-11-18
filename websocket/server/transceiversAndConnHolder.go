@@ -23,23 +23,28 @@ func newTransceiversAndConnHolder() *transceiversAndConnHolder {
 	}
 }
 
-// addTransceiverAndConn will add the provided transceiver in the internal map
-func (th *transceiversAndConnHolder) addTransceiverAndConn(transceiver Transceiver, conn websocket.WSConClient) {
+func (th *transceiversAndConnHolder) addTransceiverAndConn(transceiver Transceiver, conn websocket.WSConClient) bool {
 	th.mutex.Lock()
 	defer th.mutex.Unlock()
+
+	if th.transceiverAndConn == nil {
+		return false
+	}
 
 	th.transceiverAndConn[conn.GetID()] = tupleTransceiverAndConn{
 		transceiver: transceiver,
 		conn:        conn,
 	}
+	return true
 }
 
-// remove will remove the provided transceiver from the internal map
-func (th *transceiversAndConnHolder) remove(id string) {
+func (th *transceiversAndConnHolder) remove(id string) bool {
 	th.mutex.Lock()
 	defer th.mutex.Unlock()
 
+	_, found := th.transceiverAndConn[id]
 	delete(th.transceiverAndConn, id)
+	return found
 }
 
 // getAll will return a map with all the stored transceivers
@@ -53,4 +58,14 @@ func (th *transceiversAndConnHolder) getAll() map[string]tupleTransceiverAndConn
 	}
 
 	return transceiversAndConn
+}
+
+// takeAll prevents further registrations and hands the connections to shutdown.
+func (th *transceiversAndConnHolder) takeAll() map[string]tupleTransceiverAndConn {
+	th.mutex.Lock()
+	defer th.mutex.Unlock()
+
+	connections := th.transceiverAndConn
+	th.transceiverAndConn = nil
+	return connections
 }

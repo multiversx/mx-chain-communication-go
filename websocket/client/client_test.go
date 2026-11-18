@@ -1,18 +1,22 @@
 package client
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gorilla "github.com/gorilla/websocket"
 	"github.com/multiversx/mx-chain-communication-go/testscommon"
 	txmock "github.com/multiversx/mx-chain-communication-go/testscommon/transceiver"
 	"github.com/multiversx/mx-chain-communication-go/websocket"
+	"github.com/multiversx/mx-chain-communication-go/websocket/connection"
 	"github.com/multiversx/mx-chain-communication-go/websocket/data"
 	"github.com/multiversx/mx-chain-communication-go/websocket/transceiver"
-	"github.com/multiversx/mx-chain-core-go/core/closing"
 	"github.com/multiversx/mx-chain-core-go/data/outport"
 	"github.com/stretchr/testify/require"
 )
@@ -39,6 +43,7 @@ func TestNewWebSocketServer(t *testing.T) {
 		require.NotNil(t, ws)
 		require.Nil(t, err)
 		require.False(t, ws.IsInterfaceNil())
+		t.Cleanup(func() { _ = ws.Close() })
 	})
 
 	t.Run("empty url, should return error", func(t *testing.T) {
@@ -126,6 +131,14 @@ func TestClient_DropMessageIfNoConnection(t *testing.T) {
 	require.Nil(t, err)
 }
 
+type connectedStub struct {
+	*testscommon.WebsocketConnectionStub
+}
+
+func (s connectedStub) OpenConnectionContext(ctx context.Context, _ string) error {
+	return ctx.Err()
+}
+
 func TestClient_AckWriteFailureRedialsWhileOldSendAwaitsAck(t *testing.T) {
 	args := createArgs()
 	tx, err := transceiver.NewTransceiver(transceiver.ArgsTransceiver{
@@ -162,15 +175,16 @@ func TestClient_AckWriteFailureRedialsWhileOldSendAwaitsAck(t *testing.T) {
 	}
 	server := testscommon.NewHttpTestEchoHandler()
 	defer server.Close()
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &client{
-		wsConn:        first,
+		wsConn:        connectedStub{first},
 		transceiver:   tx,
-		safeCloser:    closing.NewSafeChanCloser(),
+		cancel:        cancel,
 		retryDuration: 10 * time.Millisecond,
 		url:           "ws" + strings.TrimPrefix(server.URL, "http") + "/echo",
 		log:           args.Log,
 	}
-	c.start()
+	go c.run(ctx)
 	defer func() { _ = c.Close() }()
 
 	result := make(chan error, 1)
@@ -191,34 +205,68 @@ func TestClient_AckWriteFailureRedialsWhileOldSendAwaitsAck(t *testing.T) {
 }
 
 func TestClient_ShutdownDuringDialClosesLateConnection(t *testing.T) {
-	started := make(chan struct{})
-	finish := make(chan struct{})
-	closed := make(chan struct{}, 2)
-	conn := &testscommon.WebsocketConnectionStub{
-		OpenConnectionCalled: func(string) error {
-			close(started)
-			<-finish
-			return nil
-		},
-		CloseCalled: func() error { closed <- struct{}{}; return nil },
-	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	peerClosed := make(chan error, 1)
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		close(entered)
+		<-release
+		upgrader := gorilla.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err == nil {
+			defer func() { _ = conn.Close() }()
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			_, _, err = conn.ReadMessage()
+		}
+		peerClosed <- err
+	}))
+	defer endpoint.Close()
+	finish := sync.OnceFunc(func() { close(release) })
+	defer finish()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	c := &client{
-		wsConn:        conn,
-		safeCloser:    closing.NewSafeChanCloser(),
+		wsConn:        connection.NewWSConnClient(time.Second),
+		cancel:        cancel,
 		transceiver:   &txmock.WebSocketTransceiverStub{},
 		retryDuration: time.Second,
+		url:           "ws" + strings.TrimPrefix(endpoint.URL, "http"),
 		log:           createArgs().Log,
 	}
-	c.start()
-	<-started
-	err := c.Close()
-	close(finish)
-	require.NoError(t, err)
-	for range 2 {
-		select {
-		case <-closed:
-		case <-time.After(time.Second):
-			t.Fatal("connection returned by dial survived shutdown")
-		}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.run(ctx)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("dial did not reach handshake")
+	}
+	result := make(chan error, 1)
+	go func() { result <- c.Close() }()
+	select {
+	case <-ctx.Done():
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown did not cancel reconnects")
+	}
+	finish()
+	select {
+	case err := <-result:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("client shutdown blocked")
+	}
+	select {
+	case err := <-peerClosed:
+		require.True(t, gorilla.IsCloseError(err, gorilla.CloseNormalClosure), "peer read: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("socket remained open")
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client retry loop survived shutdown")
 	}
 }

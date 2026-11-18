@@ -1,6 +1,7 @@
 package connection
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http/httptest"
@@ -230,4 +231,13 @@ func TestWsConnClient_CloseWithErrorShouldSetConToNil(t *testing.T) {
 
 	err = conClient.Close()
 	require.Equal(t, data.ErrConnectionNotOpen, err)
+}
+
+func TestWsConnClient_CanceledContextPreventsDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	conn := NewWSConnClient(time.Second)
+	require.ErrorIs(t, conn.OpenConnectionContext(ctx, "invalid URL"), context.Canceled)
+	require.False(t, conn.IsOpen())
+	require.ErrorIs(t, conn.Close(), data.ErrConnectionNotOpen)
 }
