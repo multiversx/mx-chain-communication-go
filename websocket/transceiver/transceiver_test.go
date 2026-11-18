@@ -3,6 +3,7 @@ package transceiver
 import (
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/multiversx/mx-chain-communication-go/testscommon"
 	webSocket "github.com/multiversx/mx-chain-communication-go/websocket"
+	"github.com/multiversx/mx-chain-communication-go/websocket/connection"
 	"github.com/multiversx/mx-chain-communication-go/websocket/data"
 )
 
@@ -326,6 +328,36 @@ func TestWsTransceiver_SendOnWriteErrorShouldCloseConnection(t *testing.T) {
 	err := webSocketTransceiver.Send([]byte("message"), outport.TopicFinalizedBlock, conn)
 	require.Equal(t, expectedErr, err)
 	require.True(t, closeCalled)
+}
+
+func TestWsTransceiver_FailedSendKeepsSubsequentDialOpen(t *testing.T) {
+	t.Parallel()
+
+	args := createArgs()
+	args.WithAcknowledge = true
+	tx, err := NewTransceiver(args)
+	require.NoError(t, err)
+	defer func() { _ = tx.Close() }()
+
+	server := testscommon.NewHttpTestEchoHandler()
+	defer server.Close()
+	conn := connection.NewWSConnClient(time.Second)
+	defer func() { _ = conn.Close() }()
+
+	senderConn := &testscommon.WebsocketConnectionStub{
+		WriteMessageCalled: func(messageType int, payload []byte) error {
+			writeErr := conn.WriteMessage(messageType, payload)
+			require.ErrorIs(t, writeErr, data.ErrConnectionNotOpen)
+			require.NoError(t, conn.OpenConnection("ws"+strings.TrimPrefix(server.URL, "http")+"/echo"))
+			return writeErr
+		},
+		CloseCalled: conn.Close,
+	}
+
+	err = tx.Send([]byte("message"), outport.TopicFinalizedBlock, senderConn)
+	require.ErrorIs(t, err, data.ErrConnectionNotOpen)
+	require.Zero(t, getNumPendingAcks(tx))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next")))
 }
 
 func TestWsTransceiver_SendOnWriteSuccessShouldNotCloseConnection(t *testing.T) {

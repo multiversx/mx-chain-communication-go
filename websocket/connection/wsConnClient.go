@@ -142,8 +142,6 @@ func (wsc *wsConnClient) Close() error {
 		_ = conn.SetWriteDeadline(time.Now().Add(wsc.writeTimeout))
 	}
 
-	// Cleanly close the connection by sending a close message and then
-	// waiting (with timeout) for the server to close the connection.
 	err := conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	if err != nil {
 		log.Trace("cannot send close message", "error", err)
