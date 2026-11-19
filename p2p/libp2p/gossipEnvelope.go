@@ -14,9 +14,21 @@ import (
 // An inline peer ID holds up to 42 key bytes and a two-byte multihash header.
 const maxGossipFromSize = 44
 
-func filterGossipPublishes(_ peer.ID, rpc *pubsub.RPC) error {
-	rpc.Publish = slices.DeleteFunc(rpc.Publish, invalidGossipEnvelope)
-	return nil
+func newGossipRPCInspector(allowedTopics []string) func(peer.ID, *pubsub.RPC) error {
+	var filter pubsub.SubscriptionFilter
+	if allowedTopics != nil {
+		filter = pubsub.NewAllowlistSubscriptionFilter(allowedTopics...)
+	}
+
+	return func(_ peer.ID, rpc *pubsub.RPC) error {
+		rpc.Publish = slices.DeleteFunc(rpc.Publish, invalidGossipEnvelope)
+		if filter != nil {
+			rpc.Subscriptions = slices.DeleteFunc(rpc.Subscriptions, func(sub *pb.RPC_SubOpts) bool {
+				return sub == nil || sub.Topicid == nil || !filter.CanSubscribe(sub.GetTopicid())
+			})
+		}
+		return nil
+	}
 }
 
 func invalidGossipEnvelope(msg *pb.Message) bool {

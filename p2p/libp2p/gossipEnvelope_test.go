@@ -30,13 +30,90 @@ func TestFilterGossipPublishes(t *testing.T) {
 		nil, boundary, {From: make([]byte, 45)}, short, {Seqno: make([]byte, 9)}, empty,
 	}
 	rpc := &pubsub.RPC{RPC: pb.RPC{Publish: entries, Control: control, Subscriptions: subs}}
-	require.NoError(t, filterGossipPublishes("relay", rpc))
+	require.NoError(t, newGossipRPCInspector(nil)("relay", rpc))
 	require.Equal(t, []*pb.Message{boundary, short, empty}, rpc.Publish)
 	require.Same(t, control, rpc.Control)
 	require.Same(t, subs[0], rpc.Subscriptions[0])
 	for _, removed := range entries[len(rpc.Publish):] {
 		require.Nil(t, removed)
 	}
+}
+
+func TestGossipSubscriptionAllowlist(t *testing.T) {
+	name := "allowed"
+	unknown := "unknown"
+	join, leave := true, false
+	add := &pb.RPC_SubOpts{Topicid: &name, Subscribe: &join}
+	remove := &pb.RPC_SubOpts{Topicid: &name, Subscribe: &leave}
+	rejected := &pb.RPC_SubOpts{Topicid: &unknown, Subscribe: &join}
+	missingName := &pb.RPC_SubOpts{Subscribe: &join}
+	for _, tt := range []struct {
+		name   string
+		topics []string
+		want   []*pb.RPC_SubOpts
+	}{
+		{"omitted", nil, []*pb.RPC_SubOpts{nil, missingName, rejected, add, remove, add}},
+		{"empty", []string{}, nil},
+		{"configured", []string{name}, []*pb.RPC_SubOpts{add, remove, add}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			inspect := newGossipRPCInspector(tt.topics)
+			if len(tt.topics) != 0 {
+				tt.topics[0] = unknown
+			}
+			entries := []*pb.RPC_SubOpts{nil, missingName, rejected, add, remove, add}
+			valid := &pb.Message{}
+			control := &pb.ControlMessage{}
+			rpc := &pubsub.RPC{RPC: pb.RPC{
+				Subscriptions: entries, Publish: []*pb.Message{nil, valid}, Control: control,
+			}}
+			require.NoError(t, inspect("relay", rpc))
+			require.Len(t, rpc.Subscriptions, len(tt.want))
+			for i, want := range tt.want {
+				require.Equal(t, want, rpc.Subscriptions[i])
+			}
+			for _, removed := range entries[len(rpc.Subscriptions):] {
+				require.Nil(t, removed)
+			}
+			require.Equal(t, []*pb.Message{valid}, rpc.Publish)
+			require.Same(t, control, rpc.Control)
+		})
+	}
+}
+
+func TestGossipSubscriptionAllowlistBeforeLocalJoin(t *testing.T) {
+	mesh := mocknet.New()
+	defer func() { _ = mesh.Close() }()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	src, err := mesh.GenPeer()
+	require.NoError(t, err)
+	dst, err := mesh.GenPeer()
+	require.NoError(t, err)
+	sender, err := pubsub.NewGossipSub(ctx, src)
+	require.NoError(t, err)
+	messenger := &networkMessenger{ctx: ctx, p2pHost: NewConnectableHost(dst)}
+	receiver, err := messenger.createPubSub(withMessageSigning, []string{"known"})
+	require.NoError(t, err)
+	for _, name := range []string{"known", "custom"} {
+		topic, err := sender.Join(name)
+		require.NoError(t, err)
+		_, err = topic.Subscribe()
+		require.NoError(t, err)
+	}
+	_, err = mesh.LinkPeers(src.ID(), dst.ID())
+	require.NoError(t, err)
+	_, err = mesh.ConnectPeers(src.ID(), dst.ID())
+	require.NoError(t, err)
+	// Both announcements arrive in the initial hello, before the receiver joins either topic.
+	require.Eventually(t, func() bool { return len(receiver.ListPeers("known")) == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.Empty(t, receiver.ListPeers("custom"))
+
+	topic, err := receiver.Join("custom")
+	require.NoError(t, err)
+	_, err = topic.Subscribe()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return len(sender.ListPeers("custom")) == 1 }, 5*time.Second, 10*time.Millisecond)
 }
 
 func TestSignedInlineGossipAuthor(t *testing.T) {
@@ -81,7 +158,7 @@ func TestGossipEnvelopeInteroperability(t *testing.T) {
 		var ps PubSub
 		if i == relay {
 			messenger := &networkMessenger{ctx: ctx, p2pHost: NewConnectableHost(h)}
-			ps, err = messenger.createPubSub(withMessageSigning)
+			ps, err = messenger.createPubSub(withMessageSigning, []string{"compatibility"})
 		} else {
 			ps, err = pubsub.NewGossipSub(ctx, h)
 		}
@@ -164,7 +241,7 @@ func TestGossipIngressWithHashedLocalIdentity(t *testing.T) {
 	original, err := pubsub.NewGossipSub(ctx, sender, pubsub.WithMessageAuthor(oversizedAuthor), pubsub.WithMessageSignaturePolicy(noSignPolicy))
 	require.NoError(t, err)
 	messenger := &networkMessenger{ctx: ctx, p2pHost: NewConnectableHost(receiver), log: &testscommon.LoggerStub{}}
-	patched, err := messenger.createPubSub(withoutMessageSigning)
+	patched, err := messenger.createPubSub(withoutMessageSigning, nil)
 	require.NoError(t, err)
 	topic, local := subscribeGossipTestTopic(t, original)
 	defer local.Cancel()

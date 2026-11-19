@@ -9,6 +9,7 @@ import (
 
 	"github.com/multiversx/mx-chain-core-go/core"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/multiversx/mx-chain-communication-go/p2p"
 	"github.com/multiversx/mx-chain-communication-go/p2p/integrationTests"
@@ -134,35 +135,43 @@ func TestBroadcastMessageComesFormTheConnectedPeers(t *testing.T) {
 	topic := "test_topic"
 	broadcastMessageDuration := time.Second * 2
 	peers, err := integrationTests.CreateFixedNetworkOf8Peers()
-	assert.Nil(t, err)
+	require.NoError(t, err)
 
 	defer func() {
 		integrationTests.ClosePeers(peers)
 	}()
 
-	// node 0 is connected only to 1 and 3 (check integrationTests.CreateFixedNetworkOf7Peers function)
-	// a broadcast message from 6 should be received on node 0 only through peers 1 and 3
+	// Node 0 can receive a broadcast from node 6 only through nodes 1 and 3.
 
 	interceptors, err := createTopicsAndMockInterceptors(peers, topic)
-	assert.Nil(t, err)
-
-	fmt.Println("bootstrapping nodes")
-	time.Sleep(integrationTests.P2pBootstrapDelay)
+	require.NoError(t, err)
 
 	broadcastIdx := 6
 	receiverIdx := 0
 	shouldReceiveFrom := []int{1, 3}
 
 	broadcastPeer := peers[broadcastIdx]
-	fmt.Printf("broadcasting message from pid %s\n", broadcastPeer.ID().Pretty())
-	broadcastPeer.Broadcast(topic, []byte("dummy"))
+	receiverInterceptor := interceptors[receiverIdx]
+	require.Eventually(t, func() bool {
+		if len(receiverInterceptor.AllMessages()) > 0 {
+			return true
+		}
+		broadcastPeer.Broadcast(topic, []byte("ready"))
+		return false
+	}, 10*time.Second, 100*time.Millisecond, "warm-up broadcast did not reach node 0")
+
+	const payload = "test broadcast"
+	broadcastPeer.Broadcast(topic, []byte(payload))
 	time.Sleep(broadcastMessageDuration)
 
 	countReceivedMessages := 0
-	receiverInterceptor := interceptors[receiverIdx]
 	for _, idx := range shouldReceiveFrom {
 		connectedPid := peers[idx].ID()
-		countReceivedMessages += len(receiverInterceptor.Messages(connectedPid))
+		for _, msg := range receiverInterceptor.Messages(connectedPid) {
+			if string(msg.Data()) == payload {
+				countReceivedMessages++
+			}
+		}
 	}
 
 	assert.Equal(t, 1, countReceivedMessages)
