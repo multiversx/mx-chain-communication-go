@@ -5,9 +5,10 @@ import (
 )
 
 type transceiversAndConnHandler interface {
-	addTransceiverAndConn(transceiver Transceiver, conn websocket.WSConClient)
-	remove(id string)
+	addTransceiverAndConn(transceiver Transceiver, conn websocket.WSConClient) bool
+	remove(id string) bool
 	getAll() map[string]tupleTransceiverAndConn
+	takeAll() map[string]tupleTransceiverAndConn
 }
 
 // Transceiver defines what a WebSocket transceiver should be able to do

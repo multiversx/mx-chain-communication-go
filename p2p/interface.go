@@ -131,10 +131,9 @@ func MessageOriginatorPid(msg MessageP2P) string {
 	return PeerIdToShortString(msg.Peer())
 }
 
-// PeerIdToShortString trims the first displayLastPidChars characters of the provided peer ID after
-// converting the peer ID to string using the Pretty functionality
+// PeerIdToShortString displays the last characters of a peer ID for diagnostics.
 func PeerIdToShortString(pid core.PeerID) string {
-	prettyPid := pid.Pretty()
+	prettyPid := PeerIDForLog(pid)
 	lenPrettyPid := len(prettyPid)
 
 	if lenPrettyPid > displayLastPidChars {
@@ -142,6 +141,15 @@ func PeerIdToShortString(pid core.PeerID) string {
 	}
 
 	return prettyPid
+}
+
+// PeerIDForLog bounds base58 work on untrusted IDs.
+func PeerIDForLog(pid core.PeerID) string {
+	const maxLogPeerIDBytes = 128
+	if len(pid) > maxLogPeerIDBytes {
+		return "<oversized>"
+	}
+	return pid.Pretty()
 }
 
 // MessageOriginatorSeq will output the sequence number as hex

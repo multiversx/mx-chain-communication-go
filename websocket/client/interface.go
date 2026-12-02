@@ -1,6 +1,8 @@
 package client
 
 import (
+	"context"
+
 	"github.com/multiversx/mx-chain-communication-go/websocket"
 )
 
@@ -10,4 +12,9 @@ type Transceiver interface {
 	SetPayloadHandler(handler websocket.PayloadHandler) error
 	Listen(connection websocket.WSConClient) (closed bool)
 	Close() error
+}
+
+type outboundConnection interface {
+	websocket.WSConClient
+	OpenConnectionContext(ctx context.Context, url string) error
 }

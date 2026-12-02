@@ -98,6 +98,9 @@ type ArgsNetworkMessenger struct {
 	P2pKeyGenerator       commonCrypto.KeyGenerator
 	NetworkType           p2p.NetworkType
 	Logger                p2p.Logger
+
+	// AllowedSubscriptionTopics limits incoming announcements. Nil allows all topics. An empty list allows none.
+	AllowedSubscriptionTopics []string
 }
 
 // NewNetworkMessenger creates a libP2P messenger by opening a port on the current machine
@@ -333,7 +336,7 @@ func addComponentsToNode(
 	peersRatingHandler := args.PeersRatingHandler
 	marshaller := args.Marshaller
 
-	pubSub, err := p2pNode.createPubSub(messageSigning)
+	pubSub, err := p2pNode.createPubSub(messageSigning, args.AllowedSubscriptionTopics)
 	if err != nil {
 		return err
 	}
@@ -441,14 +444,17 @@ func (netMes *networkMessenger) validateSeeders(seeders []string) error {
 	return nil
 }
 
-func (netMes *networkMessenger) createPubSub(messageSigning messageSigningConfig) (PubSub, error) {
+func (netMes *networkMessenger) createPubSub(messageSigning messageSigningConfig, allowedTopics []string) (PubSub, error) {
 	optsPS := make([]pubsub.Option, 0)
 	if messageSigning == withoutMessageSigning {
 		netMes.log.Warn("signature verification is turned off in network messenger instance. NOT recommended in production environment")
 		optsPS = append(optsPS, pubsub.WithMessageSignaturePolicy(noSignPolicy))
 	}
 
-	optsPS = append(optsPS, pubsub.WithMaxMessageSize(pubSubMaxMessageSize))
+	optsPS = append(optsPS,
+		pubsub.WithMaxMessageSize(pubSubMaxMessageSize),
+		pubsub.WithAppSpecificRpcInspector(newGossipRPCInspector(allowedTopics)),
+	)
 
 	return pubsub.NewGossipSub(netMes.ctx, netMes.p2pHost, optsPS...)
 }

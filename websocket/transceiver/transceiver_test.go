@@ -2,6 +2,8 @@ package transceiver
 
 import (
 	"errors"
+	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/multiversx/mx-chain-communication-go/testscommon"
 	webSocket "github.com/multiversx/mx-chain-communication-go/websocket"
+	"github.com/multiversx/mx-chain-communication-go/websocket/connection"
 	"github.com/multiversx/mx-chain-communication-go/websocket/data"
 )
 
@@ -96,8 +99,8 @@ func TestReceiver_ListenAndClose(t *testing.T) {
 
 	go func() {
 		webSocketsReceiver.Listen(conn)
-		wg.Done()
 		atomic.AddUint64(&count, 1)
+		wg.Done()
 	}()
 
 	_ = webSocketsReceiver.Close()
@@ -163,82 +166,46 @@ func TestSender_AddConnectionSendAndClose(t *testing.T) {
 	args.WithAcknowledge = true
 	webSocketTransceiver, _ := NewTransceiver(args)
 
-	write := false
-	readAck := false
-	conn1 := &testscommon.WebsocketConnectionStub{
-		GetIDCalled: func() string {
-			return "conn1"
-		},
-		WriteMessageCalled: func(messageType int, data []byte) error {
-			write = true
-			return nil
-		},
-		ReadMessageCalled: func() (messageType int, payload []byte, err error) {
-			if readAck {
-				wsMessage := &data.WsMessage{
-					Counter: 1,
-					Type:    data.AckMessage,
-				}
-				counterBytes, _ := args.PayloadConverter.ConstructPayload(wsMessage)
-				return websocket.TextMessage, counterBytes, nil
+	ack, err := args.PayloadConverter.ConstructPayload(&data.WsMessage{Counter: 1, Type: data.AckMessage})
+	require.NoError(t, err)
+	written := make(chan struct{})
+	reads := 0
+	conn := &testscommon.WebsocketConnectionStub{
+		WriteMessageCalled: func(int, []byte) error { close(written); return nil },
+		ReadMessageCalled: func() (int, []byte, error) {
+			reads++
+			switch reads {
+			case 1:
+				return websocket.BinaryMessage, []byte("0"), nil
+			case 2:
+				<-written
+				return websocket.TextMessage, ack, nil
+			default:
+				return 0, nil, io.EOF
 			}
-
-			readAck = true
-			return websocket.BinaryMessage, []byte("0"), nil
-
 		},
 	}
-
-	go func() {
-		webSocketTransceiver.Listen(conn1)
-	}()
-
-	err := webSocketTransceiver.Send([]byte("something"), outport.TopicFinalizedBlock, conn1)
-	require.Nil(t, err)
-	require.True(t, write)
-	require.True(t, readAck)
-
-	err = webSocketTransceiver.Close()
-	require.Nil(t, err)
+	done := make(chan struct{})
+	go func() { defer close(done); webSocketTransceiver.Listen(conn) }()
+	require.NoError(t, webSocketTransceiver.Send([]byte("something"), outport.TopicFinalizedBlock, conn))
+	<-done
+	require.NoError(t, webSocketTransceiver.Close())
 }
 
 func TestSender_AddConnectionSendAndWaitForAckClose(t *testing.T) {
 	args := createArgs()
 	args.WithAcknowledge = true
-	webSocketTransceiver, _ := NewTransceiver(args)
-
-	conn1 := &testscommon.WebsocketConnectionStub{
-		GetIDCalled: func() string {
-			return "conn1"
-		},
-		ReadMessageCalled: func() (messageType int, payload []byte, err error) {
-			time.Sleep(50 * time.Millisecond)
-			return websocket.BinaryMessage, []byte("0"), nil
-
-		},
-		CloseCalled: func() error {
-			return nil
-		},
+	tx, err := NewTransceiver(args)
+	require.NoError(t, err)
+	written := make(chan struct{})
+	conn := &testscommon.WebsocketConnectionStub{
+		WriteMessageCalled: func(int, []byte) error { close(written); return nil },
 	}
-
-	called := false
-	wg := &sync.WaitGroup{}
-	wg.Add(1)
-	go func() {
-		err := webSocketTransceiver.Send([]byte("something"), outport.TopicSaveAccounts, conn1)
-		require.Equal(t, data.ErrExpectedAckWasNotReceivedOnClose, err)
-		called = true
-		wg.Done()
-	}()
-
-	time.Sleep(100 * time.Millisecond)
-	go func() {
-		webSocketTransceiver.Listen(conn1)
-	}()
-
-	_ = webSocketTransceiver.Close()
-	wg.Wait()
-	require.True(t, called)
+	result := make(chan error, 1)
+	go func() { result <- tx.Send([]byte("something"), outport.TopicSaveAccounts, conn) }()
+	<-written
+	require.NoError(t, tx.Close())
+	require.ErrorIs(t, <-result, data.ErrExpectedAckWasNotReceivedOnClose)
 }
 
 func TestWsTransceiverWaitForAck(t *testing.T) {
@@ -363,6 +330,36 @@ func TestWsTransceiver_SendOnWriteErrorShouldCloseConnection(t *testing.T) {
 	require.True(t, closeCalled)
 }
 
+func TestWsTransceiver_FailedSendKeepsSubsequentDialOpen(t *testing.T) {
+	t.Parallel()
+
+	args := createArgs()
+	args.WithAcknowledge = true
+	tx, err := NewTransceiver(args)
+	require.NoError(t, err)
+	defer func() { _ = tx.Close() }()
+
+	server := testscommon.NewHttpTestEchoHandler()
+	defer server.Close()
+	conn := connection.NewWSConnClient(time.Second)
+	defer func() { _ = conn.Close() }()
+
+	senderConn := &testscommon.WebsocketConnectionStub{
+		WriteMessageCalled: func(messageType int, payload []byte) error {
+			writeErr := conn.WriteMessage(messageType, payload)
+			require.ErrorIs(t, writeErr, data.ErrConnectionNotOpen)
+			require.NoError(t, conn.OpenConnection("ws"+strings.TrimPrefix(server.URL, "http")+"/echo"))
+			return writeErr
+		},
+		CloseCalled: conn.Close,
+	}
+
+	err = tx.Send([]byte("message"), outport.TopicFinalizedBlock, senderConn)
+	require.ErrorIs(t, err, data.ErrConnectionNotOpen)
+	require.Zero(t, getNumPendingAcks(tx))
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next")))
+}
+
 func TestWsTransceiver_SendOnWriteSuccessShouldNotCloseConnection(t *testing.T) {
 	t.Parallel()
 
@@ -413,4 +410,52 @@ func TestWsTransceiver_ListenReturnsTrue(t *testing.T) {
 
 	closed := webSocketTransceiver.Listen(conn)
 	require.True(t, closed)
+}
+
+func TestTransceiver_HandlerFailureAckPolicy(t *testing.T) {
+	for _, blocking := range []bool{true, false} {
+		args := createArgs()
+		args.BlockingAckOnError = blocking
+		tx, err := NewTransceiver(args)
+		require.NoError(t, err)
+		require.NoError(t, tx.SetPayloadHandler(&testscommon.PayloadHandlerStub{
+			ProcessPayloadCalled: func([]byte, string, uint32) error { return errors.New("processing failed") },
+		}))
+		payload, err := args.PayloadConverter.ConstructPayload(&data.WsMessage{Type: data.PayloadMessage, WithAcknowledge: true, Counter: 12})
+		require.NoError(t, err)
+		wroteAck := false
+		conn := &testscommon.WebsocketConnectionStub{WriteMessageCalled: func(_ int, b []byte) error {
+			ack, err := args.PayloadConverter.ExtractWsMessage(b)
+			require.NoError(t, err)
+			require.EqualValues(t, data.AckMessage, ack.Type)
+			require.EqualValues(t, 12, ack.Counter)
+			wroteAck = true
+			return nil
+		}}
+		require.NoError(t, tx.verifyPayloadAndSendAckIfNeeded(conn, payload))
+		require.Equal(t, !blocking, wroteAck)
+	}
+}
+
+func TestTransceiver_SkipsAckWithoutClosingListener(t *testing.T) {
+	args := createArgs()
+	tx, err := NewTransceiver(args)
+	require.NoError(t, err)
+	conn := &testscommon.WebsocketConnectionStub{WriteMessageCalled: func(int, []byte) error {
+		t.Fatal("unexpected ack write")
+		return nil
+	}}
+	for _, msg := range []*data.WsMessage{
+		{Type: data.PayloadMessage},
+		{Type: 99, WithAcknowledge: true},
+	} {
+		payload, err := args.PayloadConverter.ConstructPayload(msg)
+		require.NoError(t, err)
+		require.NoError(t, tx.verifyPayloadAndSendAckIfNeeded(conn, payload))
+	}
+
+	converter, err := webSocket.NewWebSocketPayloadConverter(&testscommon.MarshallerMock{Fail: true})
+	require.NoError(t, err)
+	tx.payloadParser = converter
+	require.NoError(t, tx.sendAckIfNeeded(conn, &data.WsMessage{WithAcknowledge: true}))
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -39,6 +40,7 @@ type server struct {
 	log                        core.Logger
 	httpServer                 webSocket.HttpServerHandler
 	transceiversAndConn        transceiversAndConnHandler
+	mutPayloadHandler          sync.RWMutex
 	payloadHandler             webSocket.PayloadHandler
 	payloadVersion             uint32
 }
@@ -62,7 +64,8 @@ func NewWebSocketServer(args ArgsWebSocketServer) (*server, error) {
 		payloadVersion:             args.PayloadVersion,
 	}
 
-	wsServer.initializeServer(args.URL, data.WSRoute)
+	wsServer.httpServer = wsServer.newHTTPServer(args.URL, data.WSRoute)
+	wsServer.start()
 
 	return wsServer, nil
 }
@@ -98,21 +101,25 @@ func (s *server) connectionHandler(connection webSocket.WSConClient) {
 	})
 	if err != nil {
 		s.log.Warn("s.connectionHandler cannot create transceiver", "error", err)
+		_ = connection.Close()
 		return
 	}
-	err = webSocketTransceiver.SetPayloadHandler(s.payloadHandler)
+	err = webSocketTransceiver.SetPayloadHandler(s.currentPayloadHandler())
 	if err != nil {
 		s.log.Warn("s.SetPayloadHandler cannot set payload handler", "error", err)
 	}
 
-	s.transceiversAndConn.addTransceiverAndConn(webSocketTransceiver, connection)
+	if !s.transceiversAndConn.addTransceiverAndConn(webSocketTransceiver, connection) {
+		_ = connection.Close()
+		return
+	}
 
 	go func() {
-		// this method is blocking
 		_ = webSocketTransceiver.Listen(connection)
 		s.log.Info("connection closed", "client id", connection.GetID())
-		// if method listen will end, the client was disconnected, and we should remove the listener from the list
-		s.transceiversAndConn.remove(connection.GetID())
+		if !s.transceiversAndConn.remove(connection.GetID()) {
+			return
+		}
 		errC := connection.Close()
 		if errC != nil {
 			s.log.Trace("cannot close connection", "id", connection.GetID(), "error", errC)
@@ -120,7 +127,7 @@ func (s *server) connectionHandler(connection webSocket.WSConClient) {
 	}()
 }
 
-func (s *server) initializeServer(wsURL string, wsPath string) {
+func (s *server) newHTTPServer(wsURL string, wsPath string) *http.Server {
 	router := mux.NewRouter()
 	httpServer := &http.Server{
 		Addr:    wsURL,
@@ -130,14 +137,13 @@ func (s *server) initializeServer(wsURL string, wsPath string) {
 	upgrader := websocket.Upgrader{
 		ReadBufferSize:  1024,
 		WriteBufferSize: 1024,
+		CheckOrigin:     func(*http.Request) bool { return true },
 	}
 
 	s.log.Info("wsServer.initializeServer(): initializing WebSocket server", "url", wsURL, "path", wsPath)
 
 	addClientFunc := func(writer http.ResponseWriter, r *http.Request) {
 		s.log.Info("new connection", "route", wsPath, "remote address", r.RemoteAddr)
-
-		upgrader.CheckOrigin = func(r *http.Request) bool { return true }
 
 		ws, errUpgrade := upgrader.Upgrade(writer, r, nil)
 		if errUpgrade != nil {
@@ -155,9 +161,7 @@ func (s *server) initializeServer(wsURL string, wsPath string) {
 			"error", routeSendData.GetError())
 	}
 
-	s.httpServer = httpServer
-
-	s.start()
+	return httpServer
 }
 
 // Send will send the provided payload from args
@@ -193,8 +197,21 @@ func (s *server) start() {
 
 // SetPayloadHandler will set the provided payload handler
 func (s *server) SetPayloadHandler(handler webSocket.PayloadHandler) error {
+	if check.IfNil(handler) {
+		return data.ErrNilPayloadProcessor
+	}
+
+	s.mutPayloadHandler.Lock()
 	s.payloadHandler = handler
+	s.mutPayloadHandler.Unlock()
 	return nil
+}
+
+func (s *server) currentPayloadHandler() webSocket.PayloadHandler {
+	s.mutPayloadHandler.RLock()
+	defer s.mutPayloadHandler.RUnlock()
+
+	return s.payloadHandler
 }
 
 // Close will close the server
@@ -207,7 +224,7 @@ func (s *server) Close() error {
 		lastError = err
 	}
 
-	for _, tuple := range s.transceiversAndConn.getAll() {
+	for _, tuple := range s.transceiversAndConn.takeAll() {
 		err = tuple.transceiver.Close()
 		if err != nil {
 			s.log.Debug("server.Close() cannot close transceiver", "error", err)
@@ -220,7 +237,7 @@ func (s *server) Close() error {
 		}
 	}
 
-	err = s.payloadHandler.Close()
+	err = s.currentPayloadHandler().Close()
 	if err != nil {
 		s.log.Debug("server.Close() cannot close payload handler", "error", err)
 		lastError = err

@@ -966,9 +966,14 @@ func TestLibp2pMessenger_ConnectedPeersOnTopicOneTopicShouldWork(t *testing.T) {
 func TestLibp2pMessenger_ConnectedPeersOnTopicOneTopicDifferentViewsShouldWork(t *testing.T) {
 	netw, messenger1, messenger2 := createMockNetworkOf2()
 	messenger3, _ := libp2p.NewMockMessenger(createMockNetworkArgs(), netw)
-	messenger4, _ := libp2p.NewMockMessenger(createMockNetworkArgs(), netw)
+	args := createMockNetworkArgs()
+	args.AllowedSubscriptionTopics = []string{"topic123"}
+	messenger4, err := libp2p.NewMockMessenger(args, netw)
+	require.NoError(t, err)
 	defer closeMessengers(messenger1, messenger2, messenger3, messenger4)
 
+	require.NoError(t, messenger2.CreateTopic("topic123", false))
+	require.NoError(t, messenger2.CreateTopic("other", false))
 	_ = netw.LinkAll()
 
 	adr2 := messenger2.Addresses()[0]
@@ -982,7 +987,6 @@ func TestLibp2pMessenger_ConnectedPeersOnTopicOneTopicDifferentViewsShouldWork(t
 	//                          4
 	// 1, 2, 3 should be on topic "topic123"
 	_ = messenger1.CreateTopic("topic123", false)
-	_ = messenger2.CreateTopic("topic123", false)
 	_ = messenger3.CreateTopic("topic123", false)
 
 	// wait a bit for topic announcements
@@ -998,6 +1002,7 @@ func TestLibp2pMessenger_ConnectedPeersOnTopicOneTopicDifferentViewsShouldWork(t
 
 	assert.Equal(t, 1, len(peersOnTopic123FromMessenger4))
 	assert.True(t, containsPeerID(peersOnTopic123FromMessenger4, messenger2.ID()))
+	require.Empty(t, messenger4.ConnectedPeersOnTopic("other"))
 }
 
 func TestLibp2pMessenger_ConnectedPeersOnTopicTwoTopicsShouldWork(t *testing.T) {

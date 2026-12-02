@@ -12,6 +12,8 @@ import (
 	"time"
 
 	ggio "github.com/gogo/protobuf/io"
+	"github.com/gogo/protobuf/proto"
+	pool "github.com/libp2p/go-buffer-pool"
 	pubsub "github.com/libp2p/go-libp2p-pubsub"
 	pubsubPb "github.com/libp2p/go-libp2p-pubsub/pb"
 	"github.com/libp2p/go-libp2p/core/host"
@@ -106,13 +108,12 @@ func (ds *directSender) RegisterDirectMessageProcessor(handler p2p.MessageHandle
 }
 
 func (ds *directSender) directStreamHandler(s network.Stream) {
-	reader := ggio.NewDelimitedReader(s, maxSendBuffSize)
-
-	go func(r ggio.ReadCloser) {
+	go func() {
+		reader := bufio.NewReader(s)
 		for {
 			msg := &pubsubPb.Message{}
 
-			err := reader.ReadMsg(msg)
+			err := readDirectMessage(reader, msg)
 			if err != nil {
 				// stream has encountered an error, close this go routine
 
@@ -135,7 +136,52 @@ func (ds *directSender) directStreamHandler(s network.Stream) {
 				ds.log.Trace("p2p processReceivedDirectMessage", "error", err.Error())
 			}
 		}
-	}(reader)
+	}()
+}
+
+// Allocate large frame buffers as bytes arrive, then release them before the next frame.
+func readDirectMessage(reader *bufio.Reader, msg *pubsubPb.Message) error {
+	length, err := binary.ReadUvarint(reader)
+	if err != nil {
+		return err
+	}
+	if length > uint64(maxSendBuffSize) {
+		return io.ErrShortBuffer
+	}
+
+	size := int(length)
+	if size <= reader.Size() {
+		body, err := reader.Peek(size)
+		if err != nil {
+			if err == io.EOF && len(body) > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+		err = proto.Unmarshal(body, msg)
+		_, _ = reader.Discard(len(body))
+		return err
+	}
+
+	var body []byte
+	defer func() { pool.Put(body) }()
+	for read := 0; read < size; {
+		if read == len(body) {
+			next := pool.Get(min(size, max(pool.MinRead, 4*read)))
+			copy(next, body)
+			pool.Put(body)
+			body = next
+		}
+		n, err := reader.Read(body[read:])
+		read += n
+		if err != nil && read < size {
+			if err == io.EOF && read > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return err
+		}
+	}
+	return proto.Unmarshal(body, msg)
 }
 
 func (ds *directSender) processReceivedDirectMessage(message *pubsubPb.Message, fromConnectedPeer peer.ID) error {

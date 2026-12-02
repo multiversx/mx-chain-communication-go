@@ -1,14 +1,16 @@
 package connection
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/multiversx/mx-chain-communication-go/websocket/data"
 	logger "github.com/multiversx/mx-chain-logger-go"
+
+	"github.com/multiversx/mx-chain-communication-go/websocket/data"
 )
 
 var log = logger.GetOrCreate("connection")
@@ -40,20 +42,24 @@ func NewWSConnClientWithConn(conn *websocket.Conn, writeTimeout time.Duration) *
 
 // OpenConnection will open a new client with a background context
 func (wsc *wsConnClient) OpenConnection(url string) error {
+	return wsc.OpenConnectionContext(context.Background(), url)
+}
+
+// OpenConnectionContext checks shutdown under the same lock that publishes the socket.
+func (wsc *wsConnClient) OpenConnectionContext(ctx context.Context, url string) error {
 	wsc.mut.Lock()
 	defer wsc.mut.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if wsc.conn != nil {
 		return data.ErrConnectionAlreadyOpen
 	}
 
 	var err error
-	wsc.conn, _, err = websocket.DefaultDialer.Dial(url, nil)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	wsc.conn, _, err = websocket.DefaultDialer.DialContext(ctx, url, nil)
+	return err
 }
 
 // ReadMessage calls the underlying reading message ws connection func
@@ -136,8 +142,6 @@ func (wsc *wsConnClient) Close() error {
 		_ = conn.SetWriteDeadline(time.Now().Add(wsc.writeTimeout))
 	}
 
-	//Cleanly close the connection by sending a close message and then
-	//waiting (with timeout) for the server to close the connection.
 	err := conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, ""))
 	if err != nil {
 		log.Trace("cannot send close message", "error", err)

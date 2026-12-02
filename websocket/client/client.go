@@ -1,9 +1,11 @@
 package client
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/multiversx/mx-chain-communication-go/websocket"
@@ -12,7 +14,6 @@ import (
 	"github.com/multiversx/mx-chain-communication-go/websocket/transceiver"
 	"github.com/multiversx/mx-chain-core-go/core"
 	"github.com/multiversx/mx-chain-core-go/core/check"
-	"github.com/multiversx/mx-chain-core-go/core/closing"
 )
 
 // ArgsWebSocketClient holds the arguments needed for creating a client
@@ -31,9 +32,10 @@ type ArgsWebSocketClient struct {
 type client struct {
 	url                        string
 	retryDuration              time.Duration
-	safeCloser                 core.SafeCloser
+	cancel                     context.CancelFunc
 	log                        core.Logger
-	wsConn                     websocket.WSConClient
+	mutConn                    sync.RWMutex
+	wsConn                     outboundConnection
 	transceiver                Transceiver
 	dropMessagesIfNoConnection bool
 }
@@ -66,17 +68,18 @@ func NewWebSocketClient(args ArgsWebSocketClient) (*client, error) {
 
 	wsUrl.Path = data.WSRoute
 
+	ctx, cancel := context.WithCancel(context.Background())
 	wsClient := &client{
 		url:                        wsUrl.String(),
 		wsConn:                     connection.NewWSConnClient(time.Duration(args.RetryDurationInSeconds) * time.Second),
 		retryDuration:              time.Duration(args.RetryDurationInSeconds) * time.Second,
-		safeCloser:                 closing.NewSafeChanCloser(),
+		cancel:                     cancel,
 		transceiver:                wsTransceiver,
 		log:                        args.Log,
 		dropMessagesIfNoConnection: args.DropMessagesIfNoConnection,
 	}
 
-	wsClient.start()
+	go wsClient.run(ctx)
 
 	return wsClient, nil
 }
@@ -97,42 +100,57 @@ func checkArgs(args ArgsWebSocketClient) error {
 	return nil
 }
 
-func (c *client) start() {
-	go func() {
-		timer := time.NewTimer(c.retryDuration)
-		defer timer.Stop()
-		for {
-			err := c.wsConn.OpenConnection(c.url)
-			if err != nil && !errors.Is(err, data.ErrConnectionAlreadyOpen) {
-				c.log.Warn(fmt.Sprintf("c.openConnection(), retrying in %v...", c.retryDuration), "error", err)
-			}
+func (c *client) run(ctx context.Context) {
+	timer := time.NewTimer(c.retryDuration)
+	defer timer.Stop()
+	conn := c.currentConnection()
+	for {
+		err := conn.OpenConnectionContext(ctx, c.url)
+		if ctx.Err() != nil {
+			return
+		}
+		if err != nil && !errors.Is(err, data.ErrConnectionAlreadyOpen) {
+			c.log.Warn(fmt.Sprintf("c.openConnection(), retrying in %v...", c.retryDuration), "error", err)
+		}
 
-			if err == nil {
-				closed := c.transceiver.Listen(c.wsConn)
-				if closed {
-					_ = c.wsConn.Close()
-				}
-			}
-
-			timer.Reset(c.retryDuration)
-
-			select {
-			case <-timer.C:
-			case <-c.safeCloser.ChanClose():
+		if err == nil {
+			if !c.transceiver.Listen(conn) {
 				return
 			}
+			_ = conn.Close()
+
+			// Keep late send timeouts scoped to their original connection.
+			conn = connection.NewWSConnClient(c.retryDuration)
+			c.mutConn.Lock()
+			c.wsConn = conn
+			c.mutConn.Unlock()
 		}
-	}()
+
+		timer.Reset(c.retryDuration)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *client) currentConnection() outboundConnection {
+	c.mutConn.RLock()
+	defer c.mutConn.RUnlock()
+
+	return c.wsConn
 }
 
 // Send will send the provided payload from args
 func (c *client) Send(payload []byte, topic string) error {
-	dropMessage := c.dropMessagesIfNoConnection && !c.wsConn.IsOpen()
+	conn := c.currentConnection()
+	dropMessage := c.dropMessagesIfNoConnection && !conn.IsOpen()
 	if dropMessage {
 		return nil
 	}
 
-	return c.transceiver.Send(payload, topic, c.wsConn)
+	return c.transceiver.Send(payload, topic, conn)
 }
 
 // SetPayloadHandler set the payload handler
@@ -142,7 +160,7 @@ func (c *client) SetPayloadHandler(handler websocket.PayloadHandler) error {
 
 // Close will close the component
 func (c *client) Close() error {
-	defer c.safeCloser.Close()
+	c.cancel()
 
 	var lastErr error
 
@@ -153,7 +171,7 @@ func (c *client) Close() error {
 		lastErr = err
 	}
 
-	err = c.wsConn.Close()
+	err = c.currentConnection().Close()
 	if err != nil {
 		c.log.Warn("client.Close() cannot close connection", "error", err)
 		lastErr = err

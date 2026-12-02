@@ -5,6 +5,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1617,4 +1619,30 @@ func TestMessagesHandler_IsInterfaceNil(t *testing.T) {
 
 	mh = libp2p.NewMessagesHandlerWithNoRoutine(createMockArgMessagesHandler())
 	assert.False(t, mh.IsInterfaceNil())
+}
+
+func TestMessagesHandler_InvalidTimestampLogsBoundedSequence(t *testing.T) {
+	args := createMockArgMessagesHandler()
+	var fields []interface{}
+	args.Logger = &testscommon.LoggerStub{TraceCalled: func(msg string, values ...interface{}) {
+		if msg == "received an invalid message" {
+			fields = values[0].([]interface{})
+		}
+	}}
+	handler, err := libp2p.NewMessagesHandler(args)
+	require.NoError(t, err)
+	defer func() { _ = handler.Close() }()
+	for _, size := range []int{0, 8, 16, 17} {
+		fields = nil
+		msg := &message.Message{SeqNoField: bytes.Repeat([]byte{0xab}, size)}
+		_, err = handler.ProcessReceivedMessage(msg, providedPid, handler)
+		require.ErrorIs(t, err, p2p.ErrMessageTooOld)
+		want := strings.Repeat("ab", min(size, 16))
+		if size > 16 {
+			want += "..."
+		}
+		idx := slices.Index(fields, any("sequence"))
+		require.NotEqual(t, -1, idx)
+		require.Equal(t, want, fields[idx+1])
+	}
 }
